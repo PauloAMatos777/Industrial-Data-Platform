@@ -1,0 +1,245 @@
+version: "3.9"
+
+# ============================================================
+# docker-compose.yml — Industrial Data Platform
+# ============================================================
+# Sobe a stack completa: Kafka, Airflow, PostgreSQL, API, Dashboard
+# Uso: docker-compose up -d
+# ============================================================
+
+x-airflow-common: &airflow-common
+  image: apache/airflow:2.8.1-python3.11
+  environment: &airflow-common-env
+    AIRFLOW__CORE__EXECUTOR: LocalExecutor
+    AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg2://airflow:airflow@postgres/airflow
+    AIRFLOW__CORE__FERNET_KEY: ""
+    AIRFLOW__CORE__DAGS_ARE_PAUSED_AT_CREATION: "true"
+    AIRFLOW__CORE__LOAD_EXAMPLES: "false"
+    AIRFLOW__API__AUTH_BACKENDS: "airflow.api.auth.backend.basic_auth"
+    AIRFLOW__SCHEDULER__MIN_FILE_PROCESS_INTERVAL: 10
+    BRONZE_PATH: /data/lake/bronze
+    SILVER_PATH: /data/lake/silver
+    GOLD_PATH: /data/lake/gold
+    KAFKA_BOOTSTRAP_SERVERS: kafka:9092
+  volumes:
+    - ./orchestration/dags:/opt/airflow/dags
+    - ./processing:/opt/airflow/dags/../processing
+    - airflow_logs:/opt/airflow/logs
+    - airflow_plugins:/opt/airflow/plugins
+    - lake_data:/data/lake
+  user: "${AIRFLOW_UID:-50000}:0"
+  depends_on: &airflow-common-depends-on
+    postgres:
+      condition: service_healthy
+
+services:
+
+  # ─── Infraestrutura Base ─────────────────────────────────
+
+  postgres:
+    image: postgres:15-alpine
+    container_name: idp-postgres
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres
+      POSTGRES_DB: industrial
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./modeling/schema.sql:/docker-entrypoint-initdb.d/01-schema.sql
+    ports:
+      - "5432:5432"
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "postgres"]
+      interval: 10s
+      retries: 5
+      start_period: 5s
+    networks:
+      - idp-network
+
+  zookeeper:
+    image: confluentinc/cp-zookeeper:7.5.3
+    container_name: idp-zookeeper
+    environment:
+      ZOOKEEPER_CLIENT_PORT: 2181
+      ZOOKEEPER_TICK_TIME: 2000
+    volumes:
+      - zookeeper_data:/var/lib/zookeeper/data
+    networks:
+      - idp-network
+
+  kafka:
+    image: confluentinc/cp-kafka:7.5.3
+    container_name: idp-kafka
+    depends_on:
+      - zookeeper
+    ports:
+      - "9092:9092"
+    environment:
+      KAFKA_BROKER_ID: 1
+      KAFKA_ZOOKEEPER_CONNECT: zookeeper:2181
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:9092,PLAINTEXT_HOST://localhost:9093
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: PLAINTEXT:PLAINTEXT,PLAINTEXT_HOST:PLAINTEXT
+      KAFKA_INTER_BROKER_LISTENER_NAME: PLAINTEXT
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "true"
+      KAFKA_LOG_RETENTION_HOURS: 168    # 7 dias
+      KAFKA_LOG_SEGMENT_BYTES: 1073741824
+    volumes:
+      - kafka_data:/var/lib/kafka/data
+    healthcheck:
+      test: ["CMD", "kafka-broker-api-versions", "--bootstrap-server", "localhost:9092"]
+      interval: 10s
+      timeout: 10s
+      retries: 5
+    networks:
+      - idp-network
+
+  kafka-ui:
+    image: provectuslabs/kafka-ui:latest
+    container_name: idp-kafka-ui
+    depends_on:
+      - kafka
+    ports:
+      - "8080:8080"
+    environment:
+      KAFKA_CLUSTERS_0_NAME: industrial
+      KAFKA_CLUSTERS_0_BOOTSTRAPSERVERS: kafka:9092
+    networks:
+      - idp-network
+
+  # ─── Ingestão ────────────────────────────────────────────
+
+  plc-simulator:
+    build:
+      context: .
+      dockerfile: docker/Dockerfiles/Dockerfile.ingestion
+    container_name: idp-plc-simulator
+    depends_on:
+      kafka:
+        condition: service_healthy
+    environment:
+      KAFKA_BOOTSTRAP_SERVERS: kafka:9092
+    command: python ingestion/kafka_producer.py --interval 1.0
+    restart: unless-stopped
+    networks:
+      - idp-network
+
+  stream-consumer:
+    build:
+      context: .
+      dockerfile: docker/Dockerfiles/Dockerfile.ingestion
+    container_name: idp-stream-consumer
+    depends_on:
+      kafka:
+        condition: service_healthy
+    environment:
+      KAFKA_BOOTSTRAP_SERVERS: kafka:9092
+      BRONZE_PATH: /data/lake/bronze
+    volumes:
+      - lake_data:/data/lake
+    command: python processing/streaming/stream_consumer.py
+    restart: unless-stopped
+    networks:
+      - idp-network
+
+  # ─── Airflow ─────────────────────────────────────────────
+
+  airflow-webserver:
+    <<: *airflow-common
+    container_name: idp-airflow-web
+    command: webserver
+    ports:
+      - "8081:8080"
+    healthcheck:
+      test: ["CMD", "curl", "--fail", "http://localhost:8080/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+    networks:
+      - idp-network
+
+  airflow-scheduler:
+    <<: *airflow-common
+    container_name: idp-airflow-scheduler
+    command: scheduler
+    healthcheck:
+      test: ["CMD", "airflow", "jobs", "check", "--job-type", "SchedulerJob"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+    networks:
+      - idp-network
+
+  airflow-init:
+    <<: *airflow-common
+    container_name: idp-airflow-init
+    entrypoint: /bin/bash
+    command:
+      - -c
+      - |
+        airflow db init &&
+        airflow users create \
+          --username admin --password admin \
+          --firstname Admin --lastname User \
+          --role Admin --email admin@industrial.com
+    environment:
+      <<: *airflow-common-env
+    networks:
+      - idp-network
+
+  # ─── Serving ─────────────────────────────────────────────
+
+  api:
+    build:
+      context: .
+      dockerfile: docker/Dockerfiles/Dockerfile.api
+    container_name: idp-api
+    depends_on:
+      - postgres
+    ports:
+      - "8000:8000"
+    environment:
+      DATABASE_URL: postgresql://postgres:postgres@postgres/industrial
+      GOLD_PATH: /data/lake/gold
+      SILVER_PATH: /data/lake/silver
+    volumes:
+      - lake_data:/data/lake
+    healthcheck:
+      test: ["CMD", "curl", "--fail", "http://localhost:8000/api/v1/health"]
+      interval: 30s
+      retries: 3
+    networks:
+      - idp-network
+
+  dashboard:
+    build:
+      context: .
+      dockerfile: docker/Dockerfiles/Dockerfile.dashboard
+    container_name: idp-dashboard
+    depends_on:
+      - api
+    ports:
+      - "8501:8501"
+    environment:
+      API_BASE_URL: http://api:8000/api/v1
+      GOLD_PATH: /data/lake/gold
+    volumes:
+      - lake_data:/data/lake
+    networks:
+      - idp-network
+
+# ─── Volumes ──────────────────────────────────────────────
+
+volumes:
+  postgres_data:
+  kafka_data:
+  zookeeper_data:
+  airflow_logs:
+  airflow_plugins:
+  lake_data:     # Compartilhado entre consumer, processamento, API e dashboard
+
+# ─── Networks ─────────────────────────────────────────────
+
+networks:
+  idp-network:
+    driver: bridge
